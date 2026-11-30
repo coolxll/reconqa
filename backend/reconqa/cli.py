@@ -457,7 +457,7 @@ def cmd_pipeline(
 
 @app.command("serve")
 def cmd_serve(
-    host: str = typer.Option("0.0.0.0", "--host", help="Bind host."),
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host."),
     port: int = typer.Option(8000, "--port", help="Bind port."),
     reload: bool = typer.Option(False, "--reload", help="Enable auto-reload for development."),
 ) -> None:

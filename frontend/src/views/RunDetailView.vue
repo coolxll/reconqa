@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Archive,
@@ -88,6 +88,7 @@ const router = useRouter()
 const { activeProjectId, setActiveProject } = useWorkspace()
 
 const runId = computed(() => String(route.params.runId ?? ''))
+const routeKey = computed(() => JSON.stringify([route.params.projectId ?? '', runId.value]))
 const runsBackPath = computed(() => {
   const pid =
     run.value?.project_id ||
@@ -111,6 +112,21 @@ const run = ref<Run | null>(null)
 const siblingRuns = ref<Run[]>([])
 const harModalOpen = ref(false)
 const copiedId = ref(false)
+let routeVersion = 0
+let loadVersion = 0
+let copyResetTimer: number | undefined
+
+function currentRouteGuard() {
+  const key = routeKey.value
+  const version = routeVersion
+  return () => routeKey.value === key && routeVersion === version
+}
+
+function clearCopyResetTimer() {
+  if (copyResetTimer === undefined) return
+  window.clearTimeout(copyResetTimer)
+  copyResetTimer = undefined
+}
 
 watch(
   () => route.query.tab,
@@ -127,54 +143,71 @@ function selectTab(tab: TabId) {
 }
 
 async function reloadRun() {
-  if (!runId.value) return
+  const id = runId.value
+  if (!id) return
+  const isCurrentRoute = currentRouteGuard()
+  const version = ++loadVersion
+  const isLatestLoad = () => isCurrentRoute() && loadVersion === version
+
   try {
-    const data = await getRun(runId.value)
+    const data = await getRun(id)
+    if (!isLatestLoad()) return
     run.value = data
     errorMessage.value = ''
     if (data.project_id) {
       setActiveProject(data.project_id)
-      try {
-        siblingRuns.value = await listProjectRuns(data.project_id)
-      } catch {
-        // non-critical
-      }
+      void listProjectRuns(data.project_id)
+        .then((runs) => {
+          if (isLatestLoad()) siblingRuns.value = runs
+        })
+        .catch(() => {
+          // Non-critical: the run detail is still available.
+        })
     }
   } catch (err) {
+    if (!isLatestLoad()) return
     errorMessage.value =
       err instanceof Error ? err.message : t('runDetail.loadError')
   } finally {
-    loading.value = false
+    if (isLatestLoad()) loading.value = false
   }
 }
 
 async function handleStartRun() {
-  if (!runId.value || starting.value) return
+  const id = runId.value
+  if (!id || run.value?.id !== id || starting.value) return
+  const isCurrentRoute = currentRouteGuard()
   starting.value = true
   errorMessage.value = ''
   try {
-    run.value = await startRun(runId.value)
+    await startRun(id)
+    if (isCurrentRoute()) await reloadRun()
   } catch (err) {
+    if (!isCurrentRoute()) return
     errorMessage.value =
       err instanceof Error ? err.message : t('runDetail.startError')
   } finally {
-    starting.value = false
+    if (isCurrentRoute()) starting.value = false
   }
 }
 
 async function handleDeleteRun() {
-  if (!runId.value || deleting.value) return
+  const id = runId.value
+  if (!id || run.value?.id !== id || !confirmingDelete.value || deleting.value) return
+  const isCurrentRoute = currentRouteGuard()
+  const backPath = runsBackPath.value
   deleting.value = true
   errorMessage.value = ''
   try {
-    await deleteRun(runId.value)
-    await router.push(runsBackPath.value)
+    await deleteRun(id)
+    if (isCurrentRoute()) await router.push(backPath)
   } catch (err) {
+    if (!isCurrentRoute()) return
     errorMessage.value =
       err instanceof Error ? err.message : t('runDetail.deleteError')
     confirmingDelete.value = false
   } finally {
-    deleting.value = false
+    if (isCurrentRoute()) deleting.value = false
   }
 }
 
@@ -293,11 +326,16 @@ function formatJobSummary(job: Job): { text: string; isError?: boolean } {
 }
 
 async function copyRunId() {
-  if (!runId.value) return
+  const id = runId.value
+  if (!id || run.value?.id !== id) return
+  const isCurrentRoute = currentRouteGuard()
   try {
-    await navigator.clipboard.writeText(runId.value)
+    await navigator.clipboard.writeText(id)
+    if (!isCurrentRoute()) return
     copiedId.value = true
-    window.setTimeout(() => {
+    clearCopyResetTimer()
+    copyResetTimer = window.setTimeout(() => {
+      copyResetTimer = undefined
       copiedId.value = false
     }, 1500)
   } catch {
@@ -381,13 +419,24 @@ function stepCardClass(status: string, enabled: boolean): string {
   return 'border-slate-200 bg-white text-slate-700'
 }
 
-watch(runId, () => {
-  loading.value = true
-  reloadRun()
-})
+watch(routeKey, () => {
+  routeVersion += 1
+  run.value = null
+  siblingRuns.value = []
+  loading.value = Boolean(runId.value)
+  errorMessage.value = ''
+  starting.value = false
+  deleting.value = false
+  confirmingDelete.value = false
+  harModalOpen.value = false
+  copiedId.value = false
+  clearCopyResetTimer()
+  void reloadRun()
+}, { immediate: true })
 
-onMounted(() => {
-  reloadRun()
+onBeforeUnmount(() => {
+  routeVersion += 1
+  clearCopyResetTimer()
 })
 </script>
 
@@ -742,6 +791,7 @@ onMounted(() => {
         <!-- Live SSE Console -->
         <SseLogConsole
           :run-id="run.id"
+          :execution-id="run.execution_id"
           :status="run.status"
           @status-change="reloadRun"
         />

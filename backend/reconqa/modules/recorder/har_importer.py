@@ -161,6 +161,7 @@ def import_hars(
     scenario_name: str | None = None,
     target_domain: str | None = None,
     extract_js: bool = True,
+    preserve_existing: bool = False,
 ) -> dict[str, Any]:
     """Import, normalize, filter, and extract embedded JS bundles from existing HAR 1.2 files."""
     ensure_dir(out_dir)
@@ -175,7 +176,7 @@ def import_hars(
     total_js_extracted = 0
     js_bundles_root = out_dir / "js_bundles"
 
-    for idx, src_path in enumerate(source_files, start=1):
+    for src_path in source_files:
         raw_har = json.loads(src_path.read_text(encoding="utf-8", errors="replace"))
         log_obj = raw_har.get("log") if isinstance(raw_har, dict) else None
         if not isinstance(log_obj, dict):
@@ -195,13 +196,8 @@ def import_hars(
         else:
             base_scenario = _sanitize_scenario_name(src_path.stem)
 
-        scenario = base_scenario
-        if scenario in used_scenarios:
-            scenario = f"{base_scenario}_{idx:02d}"
-        used_scenarios.add(scenario)
-
         normalized_entries: list[dict[str, Any]] = []
-        extracted_js_files: list[str] = []
+        js_bundles: dict[str, str] = {}
         seen_js_hashes: set[str] = set()
         used_js_names: set[str] = set()
 
@@ -252,17 +248,13 @@ def import_hars(
                     digest = hashlib.sha256(body_text.encode("utf-8", errors="ignore")).hexdigest()
                     if digest not in seen_js_hashes:
                         seen_js_hashes.add(digest)
-                        js_dir = ensure_dir(js_bundles_root / scenario)
                         fname = _safe_js_filename(url, digest)
                         if fname in used_js_names:
                             stem = Path(fname).stem
                             suffix = Path(fname).suffix or ".js"
                             fname = f"{stem}_{digest[:8]}{suffix}"
                         used_js_names.add(fname)
-                        js_file = js_dir / fname
-                        js_file.write_text(body_text, encoding="utf-8")
-                        extracted_js_files.append(str(js_file))
-                        total_js_extracted += 1
+                        js_bundles[fname] = body_text
 
             normalized_entries.append(norm_entry)
 
@@ -274,19 +266,39 @@ def import_hars(
                 "entries": normalized_entries,
             }
         }
-        dest_har = out_dir / f"{scenario}.har"
-        # Atomic temp-file + os.replace breaks any existing hardlink inode cleanly
-        fd, tmp_name = tempfile.mkstemp(prefix=".har_import_", suffix=".har", dir=str(out_dir))
+        fd, tmp_name = tempfile.mkstemp(prefix=".har_import_", suffix=".tmp", dir=out_dir)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(out_har_obj, fh, ensure_ascii=False, indent=2)
-            os.replace(tmp_name, dest_har)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+            number = 1
+            while True:
+                scenario = base_scenario if number == 1 else f"{base_scenario}_{number:02d}"
+                number += 1
+                if scenario in used_scenarios:
+                    continue
+                dest_har = out_dir / f"{scenario}.har"
+                if preserve_existing:
+                    try:
+                        # Publish the complete file atomically without replacing another upload.
+                        os.link(tmp_name, dest_har)
+                    except FileExistsError:
+                        continue
+                else:
+                    # Reimport replaces the directory entry without changing linked source files.
+                    os.replace(tmp_name, dest_har)
+                used_scenarios.add(scenario)
+                break
+        finally:
+            Path(tmp_name).unlink(missing_ok=True)
+
+        extracted_js_files: list[str] = []
+        if js_bundles:
+            js_dir = ensure_dir(js_bundles_root / scenario)
+            for fname, body_text in js_bundles.items():
+                js_file = js_dir / fname
+                js_file.write_text(body_text, encoding="utf-8")
+                extracted_js_files.append(str(js_file))
+            total_js_extracted += len(extracted_js_files)
         total_entries += len(normalized_entries)
         imported_records.append(
             {

@@ -194,6 +194,8 @@ def extract_run_coverage_pct(
                     total += 1
                     src = str(op.get("x-discovery-source") or "").strip().lower()
                     srcs = op.get("x-discovery-sources")
+                    if op.get("x-http-response-observed") is False:
+                        continue
                     if src == "har-live" or (
                         isinstance(srcs, list)
                         and any(str(s).strip().lower() == "har-live" for s in srcs)
@@ -826,6 +828,68 @@ def evaluate_run_dir_gate(
         resolved_chain_dir, run_id=run_id, batch_id=batch_id
     )
     scenarios = _load_offline_scenarios(run_dir)
+
+    def has_findings_evidence(path: Path, findings: Sequence[dict[str, Any]]) -> bool:
+        if findings:
+            return True
+        # An explicit empty report is evidence of zero findings; a missing or
+        # unreadable report is not.
+        return any(
+            isinstance((_safe_read_json_dict(path / name) or {}).get("findings"), list)
+            for name in ("security/static_audit.json", "security/auth_matrix.json")
+        )
+
+    def has_coverage_evidence(path: Path, coverage: float | None) -> bool:
+        if coverage is None:
+            return False
+        report = _safe_read_json_dict(path / "hub" / "coverage_diff.json") or {}
+        covered = report.get("covered_count")
+        # An automatically generated 0% report without any observed response
+        # is useful for listing missing coverage, but is not verification evidence.
+        return covered is None or (_is_numeric(covered) and covered > 0)
+
+    has_scenario_evidence = any(
+        assertion.status in {"passed", "failed"}
+        for scenario in _extract_scenario_entries(scenarios)
+        for assertion in scenario["assertions"]
+    )
+    has_candidate_evidence = (
+        has_coverage_evidence(run_dir, cur_cov)
+        or p95_ms is not None
+        or bool(chain_runs)
+        or has_scenario_evidence
+        or has_findings_evidence(run_dir, cur_findings)
+    )
+    has_baseline_evidence = baseline_dir is None or (
+        has_coverage_evidence(baseline_dir, base_cov)
+        or has_findings_evidence(baseline_dir, base_findings or [])
+    )
+    evidence_failures = [
+        GateRuleResult(
+            rule=f"{kind}_evidence_available",
+            label=f"{kind.title()} Evidence Available",
+            passed=False,
+            message=f"No usable quality gate evidence was found for the {kind} run.",
+        )
+        for kind, available in (
+            ("candidate", has_candidate_evidence),
+            ("baseline", has_baseline_evidence),
+        )
+        if not available
+    ]
+    if evidence_failures:
+        return QualityGateResult(
+            project_name=project_name,
+            target_label=target_label or project_name or run_dir.name,
+            run_id=run_id,
+            baseline_run_id=baseline_run_id,
+            batch_id=batch_id,
+            passed=False,
+            status="failed",
+            evaluated_at=datetime.now(UTC).isoformat(),
+            rules=evidence_failures,
+            summary="FAILED: " + " ".join(rule.message for rule in evidence_failures),
+        )
 
     return evaluate_quality_gate(
         current_findings=cur_findings,

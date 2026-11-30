@@ -311,6 +311,11 @@ async def test_project_inline_replay_credential_injection_and_ssrf_guard(
             transport = httpx.ASGITransport(app=fastapi_app)
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
                 pid = (await client.post("/api/v1/projects", json={"name": "Replay Proj"})).json()["id"]
+                registered = await client.post(
+                    f"/api/v1/projects/{pid}/targets",
+                    json={"root_domain": "127.0.0.1", "base_url": f"http://127.0.0.1:{port}"},
+                )
+                registered.raise_for_status()
 
                 # Create credential with header + uploaded storage_state cookie
                 prof = (
@@ -445,6 +450,11 @@ async def test_custom_business_roles_and_replay_matrix_bfla_detection(
                 pid = (
                     await client.post("/api/v1/projects", json={"name": "Multi-Portal Health"})
                 ).json()["id"]
+                registered = await client.post(
+                    f"/api/v1/projects/{pid}/targets",
+                    json={"root_domain": "127.0.0.1", "base_url": f"http://127.0.0.1:{port}"},
+                )
+                registered.raise_for_status()
 
                 # Verify custom business role_tags work cleanly
                 created_roles = []

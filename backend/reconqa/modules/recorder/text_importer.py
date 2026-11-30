@@ -18,7 +18,6 @@ from reconqa.utils.io import ensure_dir, slugify, write_json
 
 HTTP_METHODS = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
 
-_SYNTHETIC_RESP_TEXT = json.dumps({"code": 0, "msg": "ok", "data": {}})
 
 
 @dataclass
@@ -657,35 +656,30 @@ def _to_har_entry(req: ParsedRequest, started_at: datetime) -> dict[str, Any]:
             "text": req.body,
         }
 
-    resp_bytes = len(_SYNTHETIC_RESP_TEXT.encode("utf-8"))
     return {
         "startedDateTime": started_at.isoformat(),
-        "time": 52,
+        "time": 0,
         "request": har_request,
         "response": {
-            "status": 200,
-            "statusText": "OK",
-            "httpVersion": "HTTP/1.1",
+            "status": 0,
+            "statusText": "",
+            "httpVersion": "",
             "cookies": [],
-            "headers": [{"name": "Content-Type", "value": "application/json"}],
-            "content": {
-                "size": resp_bytes,
-                "mimeType": "application/json",
-                "text": _SYNTHETIC_RESP_TEXT,
-            },
+            "headers": [],
+            "content": {"size": 0, "mimeType": ""},
             "redirectURL": "",
             "headersSize": -1,
-            "bodySize": resp_bytes,
+            "bodySize": -1,
         },
         "cache": {},
         "timings": {
-            "blocked": 0,
-            "dns": 0,
-            "connect": 0,
-            "send": 1,
-            "wait": 50,
-            "receive": 1,
-            "ssl": 0,
+            "blocked": -1,
+            "dns": -1,
+            "connect": -1,
+            "send": 0,
+            "wait": 0,
+            "receive": 0,
+            "ssl": -1,
         },
     }
 

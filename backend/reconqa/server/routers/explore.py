@@ -50,7 +50,12 @@ from reconqa.modules.discovery.seed_explorer import (
     merge_explore_results,
 )
 from reconqa.pipeline import DEFAULT_MODULES
-from reconqa.server.routers.runs import _get_run_with_jobs, _get_runner, _upsert_har_artifacts
+from reconqa.server.routers.runs import (
+    _get_run_with_jobs,
+    _get_runner,
+    _upsert_har_artifacts,
+    _validate_run_modules,
+)
 from reconqa.utils.io import ensure_dir, read_json, slugify, write_json
 
 router = APIRouter(tags=["explore"])
@@ -1621,7 +1626,7 @@ async def promote_explore_to_run(
             await db.flush()
 
     # 3. Create Run + Jobs
-    raw_modules = list(body.modules) if body.modules else list(DEFAULT_MODULES)
+    raw_modules = _validate_run_modules(body.modules or DEFAULT_MODULES)
     if "merge" not in raw_modules:
         raw_modules.insert(0, "merge")
 
@@ -1639,10 +1644,12 @@ async def promote_explore_to_run(
     )
     run_name = f"Explore · {root_domain} ({matched_count} APIs)"
 
+    execution_id = uuid.uuid4().hex
     run = Run(
         project_id=project.id,
         target_id=target.id if target else None,
         status="queued",
+        execution_id=execution_id,
         trigger_source="web",
         config_snapshot={
             "modules": raw_modules,
@@ -1660,8 +1667,6 @@ async def promote_explore_to_run(
 
     for mod in raw_modules:
         db.add(Job(run_id=run.id, module=mod, status="queued"))
-
-    await db.commit()
 
     # 4. Carry over ALL accumulated seed HARs, JS bundles/endpoints, and synthesized discovered HAR
     seed_har_dir = exp_dir / "seed_har"
@@ -1697,5 +1702,5 @@ async def promote_explore_to_run(
     await _upsert_har_artifacts(db, run)
 
     runner = _get_runner(request)
-    await runner.enqueue(run.id)
+    await runner.enqueue(run.id, execution_id)
     return await _get_run_with_jobs(db, run.id)

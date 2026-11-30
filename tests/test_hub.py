@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import yaml
 
@@ -22,6 +23,7 @@ from reconqa.modules.hub.har_parser import (
     parse_har_dir,
     parse_har_file,
 )
+from reconqa.modules.hub.inventory import build_project_inventory
 from reconqa.modules.hub.openapi_merger import merge_to_openapi
 from reconqa.modules.recorder.har_importer import import_hars
 from reconqa.modules.recorder.js_extractor import extract_js_endpoints
@@ -113,6 +115,80 @@ def test_openapi_merger_three_tier_discovery_and_biz_success(
     # Ensure no raw auth bearer secret leaked into openapi.yaml
     yaml_text = (hub_dir / "openapi.yaml").read_text(encoding="utf-8")
     assert "token-account-a" not in yaml_text
+
+
+def test_openapi_preserves_form_media_and_only_reports_observed_statuses(tmp_path: Path) -> None:
+    def capture(path, status, body=None):
+        return {
+            "request": {
+                "method": "POST",
+                "url": f"https://example.test{path}",
+                **({"postData": body} if body is not None else {}),
+            },
+            "response": {
+                "status": status,
+                "content": {"mimeType": "application/json", "text": '{"sample": 1}'},
+            },
+            "time": 10,
+        }
+
+    har_dir = tmp_path / "har"
+    har_dir.mkdir()
+    entries = [
+        capture(
+            "/api/order",
+            201,
+            {
+                "mimeType": "application/x-www-form-urlencoded; charset=UTF-8",
+                "text": "plan=standard",
+            },
+        ),
+        capture(
+            "/api/order", 202, {"mimeType": "application/json", "text": '{"quantity": 2}'}
+        ),
+        capture(
+            "/api/order",
+            0,
+            {
+                "mimeType": "multipart/form-data; boundary=Example",
+                "params": [{"name": "note", "value": "sample"}],
+            },
+        ),
+        capture("/api/no-response", 0),
+    ]
+    (har_dir / "example.har").write_text(json.dumps({"log": {"entries": entries}}), encoding="utf-8")
+    run_dir = tmp_path / "run"
+    spec = merge_to_openapi(har_dir, run_dir / "hub")
+    order = spec["paths"]["/api/order"]["post"]
+    content = order["requestBody"]["content"]
+    assert content["application/x-www-form-urlencoded"]["example"] == {"plan": "standard"}
+    assert content["multipart/form-data"]["example"] == {"note": "sample"}
+    assert content["application/json"]["example"] == {"quantity": 2}
+    assert set(order["responses"]) == {"201", "202"}
+    assert order["x-perf-baseline"]["count"] == 2
+    no_response = spec["paths"]["/api/no-response"]["post"]
+    assert set(no_response["responses"]) == {"default"}
+    assert "content" not in no_response["responses"]["default"]
+    coverage = compute_coverage_diff(run_dir / "hub" / "openapi.json", run_dir / "hub")
+    assert coverage["covered_count"] == 1
+    assert coverage["har_request_only_count"] == 1
+    assert coverage["uncovered_endpoints"][0]["source"] == "har-request-only"
+
+    inventory, inventory_spec = build_project_inventory(
+        project_id="p",
+        project_name="Example",
+        runs=[SimpleNamespace(id="r", workspace_dir=str(run_dir))],
+        explore_results=[],
+    )
+    assert {e["path"]: e["status_codes"] for e in inventory["endpoints"]} == {
+        "/api/no-response": [],
+        "/api/order": [201, 202],
+    }
+    assert inventory["har_live_count"] == 1
+    assert inventory["har_request_only_count"] == 1
+    assert inventory["coverage_pct"] == 50.0
+    assert inventory_spec["paths"]["/api/order"]["post"]["requestBody"]["content"] == content
+    assert inventory_spec["paths"]["/api/no-response"]["post"]["responses"] == no_response["responses"]
 
 
 def test_correlation_filters_static_constants_detects_chain_and_cleanup(

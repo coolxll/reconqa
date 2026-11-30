@@ -23,6 +23,7 @@ interface LogEntry {
 
 const props = defineProps<{
   runId: string
+  executionId?: string | null
   status?: string
 }>()
 
@@ -323,7 +324,7 @@ function eventPillClass(level: LogEntry['level']): string {
 }
 
 watch(
-  () => props.runId,
+  [() => props.runId, () => props.executionId],
   () => {
     logs.value = []
     connectStream()

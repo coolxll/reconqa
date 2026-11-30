@@ -224,7 +224,9 @@ def _extract_first_2xx_response(
     codes: list[int] = []
     for k in responses:
         try:
-            codes.append(int(str(k)))
+            code = int(str(k))
+            if 100 <= code <= 599:
+                codes.append(code)
         except ValueError:
             pass
     codes = sorted(set(codes))
@@ -398,6 +400,9 @@ def build_project_inventory(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build cumulative Project Master API Inventory and merged OpenAPI 3.0.3 spec."""
     bucket: dict[tuple[str, str], dict[str, Any]] = {}
+    request_bodies: dict[tuple[str, str], dict[str, Any]] = {}
+    response_specs: dict[tuple[str, str], dict[str, Any]] = {}
+    observed_response_keys: set[tuple[str, str]] = set()
     servers_seen: list[str] = []
 
     def _upsert(
@@ -417,6 +422,9 @@ def build_project_inventory(
         response_schema: dict[str, Any] | None = None,
         request_example: Any = None,
         response_example: Any = None,
+        request_body: dict[str, Any] | None = None,
+        responses: dict[str, Any] | None = None,
+        http_response_observed: bool = True,
     ) -> None:
         m = method.upper().strip()
         if m.lower() not in _HTTP_METHODS:
@@ -426,8 +434,27 @@ def build_project_inventory(
         norm_src = _normalize_source(source)
         src_prio = _SOURCE_PRIORITY.get(norm_src, 1)
         norm_custom_headers = _normalize_custom_headers(custom_headers)
+        if norm_src == "har-live" and http_response_observed:
+            observed_response_keys.add(key)
 
         cur = bucket.get(key)
+        cur_prio = _SOURCE_PRIORITY.get(cur["discovery_source"], 1) if cur is not None else 0
+        prefer_new = src_prio >= cur_prio
+
+        if isinstance(request_body, dict) and isinstance(request_body.get("content"), dict):
+            previous = request_bodies.get(key, {})
+            higher, lower = (request_body, previous) if prefer_new else (previous, request_body)
+            request_bodies[key] = {
+                **lower,
+                **higher,
+                "content": {**lower.get("content", {}), **higher.get("content", {})},
+            }
+        if responses:
+            previous = response_specs.get(key, {})
+            response_specs[key] = (
+                {**previous, **responses} if prefer_new else {**responses, **previous}
+            )
+
         if cur is None:
             bucket[key] = {
                 "method": m,
@@ -447,9 +474,6 @@ def build_project_inventory(
                 "response_example": response_example,
             }
             return
-
-        cur_prio = _SOURCE_PRIORITY.get(cur["discovery_source"], 1)
-        prefer_new = src_prio >= cur_prio
 
         if src_prio > cur_prio:
             cur["discovery_source"] = norm_src
@@ -582,15 +606,21 @@ def build_project_inventory(
             for m_key, op in path_item.items():
                 if str(m_key).lower() not in _HTTP_METHODS or not isinstance(op, dict):
                     continue
-                req_schema, req_example = _extract_json_media(op.get("requestBody"))
+                req_body = op.get("requestBody")
+                req_schema, req_example = _extract_json_media(req_body)
                 op_host = _extract_op_host(op, run_host)
                 if not include_telemetry and is_telemetry_endpoint(
                     str(raw_path), op_host, req_example
                 ):
                     continue
-                status_codes, resp_schema, resp_example = _extract_first_2xx_response(
-                    op.get("responses")
-                )
+                responses = op.get("responses")
+                response_spec = {
+                    str(code): value
+                    for code, value in (responses.items() if isinstance(responses, dict) else ())
+                    if isinstance(value, dict)
+                    and (str(code) == "default" or re.fullmatch(r"[1-5](?:[0-9]{2}|XX)", str(code)))
+                }
+                status_codes, resp_schema, resp_example = _extract_first_2xx_response(response_spec)
                 op_scenarios = [str(s) for s in (op.get("x-scenarios") or []) if str(s).strip()]
                 op_tags = [str(t) for t in (op.get("tags") or []) if str(t).strip()]
                 op_params = [p for p in (op.get("parameters") or []) if isinstance(p, dict)]
@@ -614,6 +644,9 @@ def build_project_inventory(
                     response_schema=resp_schema,
                     request_example=req_example,
                     response_example=resp_example,
+                    request_body=req_body,
+                    responses=response_spec,
+                    http_response_observed=op.get("x-http-response-observed") is not False,
                 )
 
     # 3. Sort endpoints (`har-live` first, then method, path) & compute rollups
@@ -629,8 +662,11 @@ def build_project_inventory(
         ep["scenarios"] = sorted(set(ep["scenarios"]), key=_natural_sort_key)
 
     total_endpoints = len(endpoints)
-    har_live_count = sum(1 for ep in endpoints if ep["discovery_source"] == "har-live")
-    js_static_count = total_endpoints - har_live_count
+    har_live_count = len(observed_response_keys)
+    har_request_only_count = (
+        sum(1 for ep in endpoints if ep["discovery_source"] == "har-live") - har_live_count
+    )
+    js_static_count = total_endpoints - har_live_count - har_request_only_count
     coverage_pct = round((har_live_count / total_endpoints) * 100.0, 2) if total_endpoints else 0.0
 
     all_scenarios = sorted(
@@ -642,7 +678,7 @@ def build_project_inventory(
     for ep in endpoints:
         pfx = _group_prefix(ep["path"])
         prefix_totals[pfx]["total"] += 1
-        if ep["discovery_source"] == "har-live":
+        if (ep["method"], ep["path"]) in observed_response_keys:
             prefix_totals[pfx]["covered"] += 1
 
     by_prefix = [
@@ -667,6 +703,7 @@ def build_project_inventory(
         "explore_sessions_count": len(explore_results),
         "total_endpoints": total_endpoints,
         "har_live_count": har_live_count,
+        "har_request_only_count": har_request_only_count,
         "js_static_count": js_static_count,
         "coverage_pct": coverage_pct,
         "scenarios": all_scenarios,
@@ -693,38 +730,19 @@ def build_project_inventory(
             op_obj["tags"] = ep["tags"]
         if ep["parameters"]:
             op_obj["parameters"] = ep["parameters"]
-        if ep["request_schema"] is not None or ep["request_example"] is not None:
-            media_req: dict[str, Any] = {}
-            if ep["request_schema"] is not None:
-                media_req["schema"] = ep["request_schema"]
-            if ep["request_example"] is not None:
-                media_req["example"] = ep["request_example"]
-            req_media_type = "application/json"
-            if isinstance(ep["request_example"], str):
-                non_comment = "\n".join(
-                    line for line in ep["request_example"].splitlines()
-                    if not line.lstrip().startswith("#")
-                ).lstrip()
-                if non_comment.startswith(("query", "mutation", "subscription", "{")):
-                    req_media_type = "application/graphql"
-            op_obj["requestBody"] = {"content": {req_media_type: media_req}}
-
-        responses_obj: dict[str, Any] = {}
-        primary_code = str(ep["status_codes"][0]) if ep["status_codes"] else "200"
-        resp_entry: dict[str, Any] = {"description": "Response"}
-        if ep["response_schema"] is not None or ep["response_example"] is not None:
-            media_resp: dict[str, Any] = {}
-            if ep["response_schema"] is not None:
-                media_resp["schema"] = ep["response_schema"]
-            if ep["response_example"] is not None:
-                media_resp["example"] = ep["response_example"]
-            resp_entry["content"] = {"application/json": media_resp}
-        responses_obj[primary_code] = resp_entry
-        for code in ep["status_codes"]:
-            code_str = str(code)
-            if code_str not in responses_obj:
-                responses_obj[code_str] = {"description": f"HTTP {code_str}"}
-        op_obj["responses"] = responses_obj
+        key = (ep["method"], ep["path"])
+        if ep["discovery_source"] == "har-live":
+            op_obj["x-http-response-observed"] = key in observed_response_keys
+        if request_bodies.get(key, {}).get("content"):
+            op_obj["requestBody"] = request_bodies[key]
+        responses = response_specs.get(key, {})
+        if len(responses) > 1 and responses.get("default") == {
+            "description": "No HTTP response was recorded."
+        }:
+            responses = {code: value for code, value in responses.items() if code != "default"}
+        op_obj["responses"] = responses or {
+            "default": {"description": "No HTTP response was recorded."}
+        }
 
         openapi_paths.setdefault(ep["path"], {})[m_low] = op_obj
 

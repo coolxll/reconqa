@@ -49,6 +49,7 @@ class AcceptanceApiPrefixItem(BaseModel):
 class AcceptanceApiCoverage(BaseModel):
     total_endpoints: int = 0
     har_live_count: int = 0
+    har_request_only_count: int = 0
     js_static_count: int = 0
     coverage_pct: float = 0.0
     runs_merged_count: int = 0
@@ -204,7 +205,7 @@ class AcceptancePerformanceSummary(BaseModel):
 
 
 class AcceptanceSummaryVerdict(BaseModel):
-    overall_status: Literal["passed", "attention_needed", "failed"] = "passed"
+    overall_status: Literal["passed", "attention_needed", "failed"] = "attention_needed"
     api_coverage_pct: float = 0.0
     capability_coverage_pct: float = 0.0
     p0_p1_effective_pct: float = 0.0
@@ -619,6 +620,7 @@ def build_acceptance_report_data(
     api_coverage = AcceptanceApiCoverage(
         total_endpoints=_safe_int(inv.get("total_endpoints"), 0),
         har_live_count=_safe_int(inv.get("har_live_count"), 0),
+        har_request_only_count=_safe_int(inv.get("har_request_only_count"), 0),
         js_static_count=_safe_int(inv.get("js_static_count"), 0),
         coverage_pct=_safe_float(inv.get("coverage_pct"), 0.0),
         runs_merged_count=_safe_int(inv.get("runs_merged_count"), 0),
@@ -916,10 +918,22 @@ def build_acceptance_report_data(
     )
 
     cap_cov_pct = _safe_float(cap_metrics.get("capability_coverage_pct"), 0.0)
+    has_evidence = bool(
+        api_coverage.har_live_count > 0
+        or scenario_stats.assertions_passed > 0
+        or scenario_stats.assertions_failed > 0
+        or scenario_stats.negative_cases_covered > 0
+        or chain_summary.total_chain_runs > 0
+        or sec_model.total_count > 0
+        or perf_model.total_count > 0
+        or _safe_int((har_summary or {}).get("total_requests")) > 0
+        or str((k6_clean or {}).get("status") or "").lower() == "completed"
+    )
     if sec_model.high_critical_count > 0 or chain_summary.failed_chains > 0:
         overall: Literal["passed", "attention_needed", "failed"] = "failed"
     elif (
-        perf_model.high_critical_count > 0
+        not has_evidence
+        or perf_model.high_critical_count > 0
         or (scenario_stats.p0_p1_total > 0 and scenario_stats.p0_p1_effective_pct < 100.0)
         or (api_coverage.total_endpoints > 0 and api_coverage.coverage_pct < 50.0)
     ):
@@ -1039,6 +1053,7 @@ def render_acceptance_report_markdown(data: AcceptanceReportData | dict[str, Any
         "",
         f"- Total Endpoints: **{cov.total_endpoints}**",
         f"- HAR Live Covered: **{cov.har_live_count}**",
+        f"- HAR Requests Without an Observed Response: **{cov.har_request_only_count}**",
         f"- JS Static Discovered: **{cov.js_static_count}**",
         f"- Coverage: **{cov.coverage_pct:.2f}%**",
         f"- Completed Runs Merged: **{cov.runs_merged_count}** | Explore Sessions: **{cov.explore_sessions_count}**",
@@ -1530,6 +1545,7 @@ def render_acceptance_report_html(data: AcceptanceReportData | dict[str, Any]) -
         "<p>"
         f"Total Endpoints: <strong>{cov.total_endpoints}</strong> | "
         f"HAR Live: <strong>{cov.har_live_count}</strong> | "
+        f"HAR Requests Without an Observed Response: <strong>{cov.har_request_only_count}</strong> | "
         f"JS Static: <strong>{cov.js_static_count}</strong> | "
         f"Coverage: <strong>{cov.coverage_pct:.2f}%</strong> | "
         f"Runs Merged: <strong>{cov.runs_merged_count}</strong> | "

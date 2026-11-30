@@ -196,6 +196,33 @@ def _start_local_server(
     return server, port, thread
 
 
+def test_offline_gate_requires_candidate_and_supplied_baseline_evidence(tmp_path: Path) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    _write_json(empty / "hub" / "coverage_diff.json", {"coverage_pct": "unavailable"})
+    result = evaluate_run_dir_gate(empty)
+    assert not result.passed
+    assert [rule.rule for rule in result.rules] == ["candidate_evidence_available"]
+
+    request_only = tmp_path / "request-only"
+    _write_json(
+        request_only / "hub" / "coverage_diff.json",
+        {"coverage_pct": 0.0, "total_endpoints": 1, "covered_count": 0, "har_request_only_count": 1},
+    )
+    assert not evaluate_run_dir_gate(request_only).passed
+
+    valid = tmp_path / "audited"
+    _write_json(valid / "security" / "static_audit.json", {"findings": []})
+    assert evaluate_run_dir_gate(valid).passed
+    result = evaluate_run_dir_gate(valid, baseline_dir=empty)
+    assert not result.passed
+    assert [rule.rule for rule in result.rules] == ["baseline_evidence_available"]
+
+    cli_result = CliRunner().invoke(cli_app, ["gate", "--run-dir", str(empty), "--json"])
+    assert cli_result.exit_code == 1
+    assert json.loads(cli_result.stdout)["status"] == "failed"
+
+
 def test_quality_gate_offline_rules_pass_and_fail(tmp_path: Path) -> None:
     """Verify all 4 rules pass and fail independently in offline run-dir evaluation."""
     base_dir = _build_offline_run_dir(

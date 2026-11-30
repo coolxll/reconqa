@@ -375,6 +375,7 @@ class ProjectInventoryResponse(BaseModel):
     explore_sessions_count: int
     total_endpoints: int
     har_live_count: int
+    har_request_only_count: int = 0
     js_static_count: int
     coverage_pct: float
     scenarios: list[str] = Field(default_factory=list)
@@ -940,6 +941,7 @@ class RunOut(BaseModel):
     project_id: str
     target_id: str | None = None
     status: str
+    execution_id: str | None = None
     trigger_source: str
     workspace_dir: str
     config_snapshot: dict[str, Any] = Field(default_factory=dict)
@@ -1061,6 +1063,7 @@ class CoverageDiffReport(BaseModel):
     total_endpoints: int = 0
     covered_count: int = 0
     uncovered_count: int = 0
+    har_request_only_count: int = 0
     js_static_inferred_uncovered_count: int = 0
     js_static_uncovered_count: int = 0
     coverage_pct: float = 0.0

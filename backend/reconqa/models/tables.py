@@ -80,6 +80,7 @@ class Run(Base):
         ForeignKey("targets.id", ondelete="SET NULL"), nullable=True
     )
     status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
+    execution_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     trigger_source: Mapped[str] = mapped_column(String(32), default="web")
     workspace_dir: Mapped[str] = mapped_column(String(512), default="")
     config_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)

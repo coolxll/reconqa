@@ -20,7 +20,7 @@ test:
 	uv run pytest -v
 
 serve:
-	uv run reconqa serve --host 0.0.0.0 --port 8000 --reload
+	uv run reconqa serve --port 8000 --reload
 
 dev-web:
 	cd frontend && npm install && npm run dev

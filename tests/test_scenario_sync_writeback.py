@@ -502,6 +502,11 @@ async def test_sync_opt_out_and_tryit_replay_auto_binding(
                 assert rp_auto_data["synced_assertions"] == 1
 
                 # Case 4d: Network error on Replay (resp.error != None) does not touch scenario assertions
+                registered = await client.post(
+                    f"/api/v1/projects/{pid}/targets",
+                    json={"root_domain": "127.0.0.1", "base_url": "http://127.0.0.1:1"},
+                )
+                registered.raise_for_status()
                 rp_err = await client.post(
                     f"/api/v1/projects/{pid}/replay",
                     json={
@@ -1178,6 +1183,11 @@ async def test_replay_unreachable_with_explicit_assertions_preserves_db_status(
                 sc_id = sc["id"]
 
                 # Unreachable URL WITH explicit body.assertions must NOT evaluate or overwrite DB to "failed"
+                registered = await client.post(
+                    f"/api/v1/projects/{pid}/targets",
+                    json={"root_domain": "127.0.0.1", "base_url": "http://127.0.0.1:1"},
+                )
+                registered.raise_for_status()
                 rp_err = await client.post(
                     f"/api/v1/projects/{pid}/replay",
                     json={

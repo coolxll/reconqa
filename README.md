@@ -84,6 +84,10 @@ Open **`http://localhost:5173`**:
 - **Historical Trends (`/trends` → `/p/:projectId/trends`)**: Multi-run ECharts coverage, finding severity, Run A→B diff comparison, and embedded **Quality Gate** evaluation.
 - **Toolchain Doctor (`/system/doctor`)**: Inspect 14 optional tools and trigger one-click user-space installation for supported binaries.
 
+The API and Web Console bind to localhost by default, including their published Compose ports.
+For shared access, put the console and API behind an authenticated HTTPS reverse proxy
+and keep their direct ports private. ReconQA has no built-in user login.
+
 ### 3. Optional External CLI Tools
 
 Core HAR/cURL import, OpenAPI merging, GraphQL splitting, correlation graphs, online Chain/TryIt deep assertions, Java codegen, static security audits, HAR performance profiling, Acceptance Report / Postman v2.1 exports, and `reconqa gate` work with **zero external binaries**. Install optional CLI tools only when you need live external execution or active scanning:

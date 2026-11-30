@@ -59,7 +59,8 @@ def _render_markdown(report: CoverageDiffReport) -> str:
         "| --- | ---: |",
         f"| Total Endpoints | {report.total_endpoints} |",
         f"| Covered (`har-live`) | {report.covered_count} |",
-        f"| Uncovered (JS Static) | {report.uncovered_count} |",
+        f"| Uncovered | {report.uncovered_count} |",
+        f"| Uncovered (No Recorded HTTP Response) | {report.har_request_only_count} |",
         f"| Uncovered (`js-static-inferred`, High Priority) | {report.js_static_inferred_uncovered_count} |",
         f"| Uncovered (`js-static`, Path Only) | {report.js_static_uncovered_count} |",
         f"| Overall Coverage | {report.coverage_pct:.2f}% |",
@@ -115,6 +116,7 @@ def compute_coverage_diff(openapi_path: Path, out_dir: Path) -> dict[str, Any]:
     prefix_totals: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "covered": 0})
     inferred_uncovered = 0
     static_uncovered = 0
+    har_request_only = 0
 
     seen_keys: set[tuple[str, str]] = set()
     for raw_path, path_item in paths.items():
@@ -132,6 +134,8 @@ def compute_coverage_diff(openapi_path: Path, out_dir: Path) -> dict[str, Any]:
             seen_keys.add(dedup_key)
 
             source = str(op.get("x-discovery-source") or "har-live")
+            if source == "har-live" and op.get("x-http-response-observed") is False:
+                source = "har-request-only"
             scenarios = [str(s) for s in (op.get("x-scenarios") or [])]
             prefix_totals[prefix]["total"] += 1
 
@@ -145,7 +149,10 @@ def compute_coverage_diff(openapi_path: Path, out_dir: Path) -> dict[str, Any]:
                     }
                 )
             else:
-                if source == "js-static-inferred":
+                if source == "har-request-only":
+                    har_request_only += 1
+                    priority = "high"
+                elif source == "js-static-inferred":
                     inferred_uncovered += 1
                     priority = "high"
                 else:
@@ -164,7 +171,7 @@ def compute_coverage_diff(openapi_path: Path, out_dir: Path) -> dict[str, Any]:
                 )
 
     # Sort uncovered endpoints: js-static-inferred first, then path & method
-    source_rank = {"js-static-inferred": 0, "js-static": 1}
+    source_rank = {"har-request-only": 0, "js-static-inferred": 1, "js-static": 2}
     uncovered_endpoints.sort(
         key=lambda e: (source_rank.get(e.source, 2), e.path, e.method)
     )
@@ -195,6 +202,7 @@ def compute_coverage_diff(openapi_path: Path, out_dir: Path) -> dict[str, Any]:
         total_endpoints=total,
         covered_count=covered_count,
         uncovered_count=uncovered_count,
+        har_request_only_count=har_request_only,
         js_static_inferred_uncovered_count=inferred_uncovered,
         js_static_uncovered_count=static_uncovered,
         coverage_pct=coverage_pct,

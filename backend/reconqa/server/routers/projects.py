@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import re
+import ssl
 import time
 import uuid
 from datetime import UTC, datetime
@@ -986,20 +987,54 @@ def _validate_replay_target(method_raw: str, url_raw: str) -> tuple[str, str, st
 
     raw_url = (url_raw or "").strip()
     wire_url = raw_url.split("#", 1)[0]
-    parsed = urlparse(wire_url)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+    try:
+        parsed = httpx.URL(wire_url)
+    except httpx.InvalidURL:
+        parsed = httpx.URL("")
+    if parsed.scheme not in {"http", "https"} or not parsed.host or parsed.userinfo:
         raise HTTPException(
             status_code=400,
             detail="Replay URL must use http:// or https:// with a valid host.",
         )
 
-    target_host = parsed.hostname.lower()
+    target_host = parsed.host.lower()
     if _is_blocked_metadata_host(target_host):
         raise HTTPException(
             status_code=400,
             detail="Requests to cloud metadata or link-local addresses are blocked.",
         )
-    return method, wire_url, target_host
+    return method, str(parsed), target_host
+
+
+async def _require_replay_credential_origin(
+    db: AsyncSession, project_id: str, wire_url: str
+) -> None:
+    def origin(raw: str) -> tuple[str, bytes, int | None]:
+        url = httpx.URL(raw)
+        return (url.scheme, url.raw_host, url.port)
+
+    requested_origin = origin(wire_url)
+    target_urls = await db.scalars(select(Target.base_url).where(Target.project_id == project_id))
+    for target_url in target_urls:
+        try:
+            if origin(target_url) == requested_origin:
+                return
+        except httpx.InvalidURL:
+            continue
+    raise HTTPException(
+        status_code=403, detail="Register this URL origin as a project target before using a saved credential."
+    )
+
+
+def _replay_tls_context() -> bool | ssl.SSLContext:
+    if settings.replay_ca_file is None:
+        return True
+    context = ssl.create_default_context()
+    try:
+        context.load_verify_locations(cafile=settings.replay_ca_file)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail="Configured replay CA bundle could not be loaded.") from exc
+    return context
 
 
 async def _execute_single_replay(
@@ -1027,6 +1062,8 @@ async def _execute_single_replay(
             merged_headers.pop(existing_k, None)
         merged_headers[clean_k] = str(v)
         lower_to_key[clean_k.lower()] = clean_k
+    if profile is not None:
+        merged_headers = {key: value for key, value in merged_headers.items() if key.lower() != "host"}
 
     req_kwargs: dict[str, Any] = {
         "headers": merged_headers,
@@ -1045,7 +1082,7 @@ async def _execute_single_replay(
     t0 = time.perf_counter()
     try:
         async with httpx.AsyncClient(
-            verify=False,
+            verify=_replay_tls_context(),
             follow_redirects=False,
             timeout=timeout_sec,
             trust_env=trust_env,
@@ -1169,6 +1206,7 @@ async def replay_project_endpoint(
                 status_code=404,
                 detail=f"Credential '{body.credential_id}' not found in project '{project_id}'",
             )
+        await _require_replay_credential_origin(db, project_id, wire_url)
 
     resp, _ = await _execute_single_replay(
         method=method,
@@ -1261,6 +1299,8 @@ async def replay_project_endpoint_matrix(
             selected_profiles.append(prof)
     else:
         selected_profiles = all_profiles
+    if selected_profiles:
+        await _require_replay_credential_origin(db, project_id, wire_url)
 
     targets: list[tuple[str | None, str, str, AuthProfile | None]] = []
     if body.include_anonymous:

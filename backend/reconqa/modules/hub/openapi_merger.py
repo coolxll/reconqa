@@ -105,6 +105,7 @@ BIZ_CODE_CANDIDATE_KEYS = (
 )
 
 HTTP_METHODS_WITH_BODY = {"POST", "PUT", "PATCH", "DELETE"}
+_FORM_MEDIA_TYPES = {"application/x-www-form-urlencoded", "multipart/form-data"}
 
 _AUTH_ERROR_MSG_PHRASES = (
     "未登录",
@@ -623,60 +624,44 @@ def merge_to_openapi(
         # Request Body
         request_body: dict[str, Any] | None = None
         if method in HTTP_METHODS_WITH_BODY:
-            merged_req_schema: dict[str, Any] | None = None
-            req_example: Any = None
+            content: dict[str, dict[str, Any]] = {}
             for e in har_group:
-                if e.request_json is not None:
-                    s = _infer_schema(e.request_json)
-                    merged_req_schema = (
-                        s if merged_req_schema is None else _merge_schemas(merged_req_schema, s)
-                    )
-                    if req_example is None:
-                        req_example = _redact_example(e.request_json)
-                elif e.request_form:
-                    s = _infer_schema(e.request_form)
-                    merged_req_schema = (
-                        s if merged_req_schema is None else _merge_schemas(merged_req_schema, s)
-                    )
-                    if req_example is None:
-                        req_example = _redact_example(e.request_form)
+                media_type = e.request_mime_type.split(";", 1)[0].strip().lower()
+                if e.request_form or (
+                    media_type in _FORM_MEDIA_TYPES and e.request_body_raw is not None
+                ):
+                    if media_type not in _FORM_MEDIA_TYPES:
+                        media_type = "application/x-www-form-urlencoded"
+                    payload: Any = e.request_form or None
+                    schema = _infer_schema(payload) if payload is not None else {"type": "object"}
+                elif e.request_json is not None:
+                    if media_type != "application/json" and not media_type.endswith("+json"):
+                        media_type = "application/json"
+                    payload = e.request_json
+                    schema = _infer_schema(payload)
+                elif e.request_body_raw and "graphql" in media_type:
+                    media_type = "application/graphql"
+                    payload = e.request_body_raw
+                    schema = {"type": "string"}
+                else:
+                    continue
 
-            if merged_req_schema is None and js_req_keys:
-                merged_req_schema = _schema_from_js_keys(js_req_keys)
+                media = content.setdefault(media_type, {})
+                media["schema"] = _merge_schemas(media.get("schema") or {}, schema)
+                if payload is not None and "example" not in media:
+                    media["example"] = _redact_example(payload)
 
-            if merged_req_schema is not None:
-                media: dict[str, Any] = {"schema": merged_req_schema}
-                if req_example is not None:
-                    media["example"] = req_example
-                request_body = {
-                    "required": True,
-                    "content": {"application/json": media},
-                }
-            else:
-                raw_gql_example = next(
-                    (
-                        e.request_body_raw
-                        for e in har_group
-                        if e.request_body_raw and "graphql" in (e.request_mime_type or "").lower()
-                    ),
-                    None,
-                )
-                if raw_gql_example is not None:
-                    request_body = {
-                        "required": True,
-                        "content": {
-                            "application/graphql": {
-                                "schema": {"type": "string"},
-                                "example": raw_gql_example,
-                            }
-                        },
-                    }
+            if not content and js_req_keys:
+                content["application/json"] = {"schema": _schema_from_js_keys(js_req_keys)}
+            if content:
+                request_body = {"required": True, "content": content}
 
         # Responses
         responses: dict[str, Any] = {}
         resp_by_status: dict[int, list[HarEntry]] = defaultdict(list)
-        for e in har_group:
-            resp_by_status[e.status or 200].append(e)
+        recorded_responses = [e for e in har_group if 100 <= e.status <= 599]
+        for e in recorded_responses:
+            resp_by_status[e.status].append(e)
 
         for status_code, status_entries in sorted(resp_by_status.items()):
             merged_resp_schema: dict[str, Any] | None = None
@@ -700,18 +685,18 @@ def merge_to_openapi(
             responses[str(status_code)] = resp_obj
 
         if not responses:
-            default_resp: dict[str, Any] = {"description": "Inferred static endpoint response"}
+            default_resp: dict[str, Any] = {"description": "No HTTP response was recorded."}
             if js_resp_keys:
                 default_resp["content"] = {
                     "application/json": {"schema": _schema_from_js_keys(js_resp_keys)}
                 }
-            responses["200"] = default_resp
+            responses["default"] = default_resp
 
         # Performance baseline
-        times = [e.time_ms for e in har_group]
-        sizes = [e.response_size for e in har_group]
+        times = [e.time_ms for e in recorded_responses]
+        sizes = [e.response_size for e in recorded_responses]
         perf_baseline = {
-            "count": len(har_group),
+            "count": len(recorded_responses),
             "p50_ms": _percentile(times, 50.0),
             "p95_ms": _percentile(times, 95.0),
             "avg_bytes": round(sum(sizes) / len(sizes)) if sizes else 0,
@@ -725,7 +710,7 @@ def merge_to_openapi(
             har_group,
             norm_path,
             project_config,
-            global_fallback=global_biz_success if har_group else None,
+            global_fallback=global_biz_success if recorded_responses else None,
         )
 
         endpoint_host_counts = Counter(e.host for e in har_group if e.host)
@@ -758,6 +743,8 @@ def merge_to_openapi(
             operation["x-host"] = endpoint_host
         if endpoint_origin:
             operation["x-origin"] = endpoint_origin
+        if har_group:
+            operation["x-http-response-observed"] = bool(recorded_responses)
         gql_op_name = next(
             (e.graphql_operation_name for e in har_group if e.graphql_operation_name), None
         )

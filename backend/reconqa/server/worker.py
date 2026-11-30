@@ -6,17 +6,20 @@ import asyncio
 import concurrent.futures
 from collections import defaultdict
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from reconqa.config import settings
 from reconqa.models.db import get_session_factory
 from reconqa.models.tables import Artifact, AuthProfile, Finding, Job, Run, Target
 from reconqa.pipeline import DEFAULT_MODULES, run_pipeline
+
+_TERMINAL_EVENTS = {"run_completed", "run_failed", "server_shutdown"}
 
 
 def _utcnow() -> datetime:
@@ -31,7 +34,7 @@ class TaskRunner(Protocol):
 
     async def stop(self) -> None: ...
 
-    async def enqueue(self, run_id: str) -> None: ...
+    async def enqueue(self, run_id: str, execution_id: str) -> None: ...
 
     def subscribe_events(self, run_id: str) -> AsyncIterator[dict[str, Any]]: ...
 
@@ -40,13 +43,14 @@ class InProcessTaskRunner:
     """Default asyncio.Queue-backed worker with SQLAlchemy persistence and SSE fan-out."""
 
     def __init__(self, max_history_per_run: int = 200) -> None:
-        self._queue: asyncio.Queue[str] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
         self._worker_task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = defaultdict(set)
-        self._history: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        self._history: dict[str, tuple[str, list[dict[str, Any]]]] = {}
         self._max_history = max_history_per_run
         self._running = False
+        self._start_lock = asyncio.Lock()
         self._db_lock: asyncio.Lock = asyncio.Lock()
 
     async def _reconcile_inconsistent_jobs(self) -> int:
@@ -114,13 +118,15 @@ class InProcessTaskRunner:
             return 0
         return reconciled
 
-    async def start(self) -> None:
-        if self._running and self._worker_task is not None and not self._worker_task.done():
-            return
-        self._loop = asyncio.get_running_loop()
-        await self._reconcile_inconsistent_jobs()
-        self._running = True
-        self._worker_task = asyncio.create_task(self._worker_loop(), name="reconqa-task-worker")
+    async def start(self, *, reconcile: bool = True) -> None:
+        async with self._start_lock:
+            if self._running and self._worker_task is not None and not self._worker_task.done():
+                return
+            self._loop = asyncio.get_running_loop()
+            if reconcile:
+                await self._reconcile_inconsistent_jobs()
+            self._running = True
+            self._worker_task = asyncio.create_task(self._worker_loop(), name="reconqa-task-worker")
 
     async def stop(self) -> None:
         self._running = False
@@ -130,15 +136,7 @@ class InProcessTaskRunner:
         }
         for sub_set in list(self._subscribers.values()):
             for sub_q in list(sub_set):
-                if sub_q.full():
-                    try:
-                        sub_q.get_nowait()
-                    except asyncio.QueueEmpty:
-                        pass
-                try:
-                    sub_q.put_nowait(shutdown_event)
-                except asyncio.QueueFull:
-                    pass
+                self._deliver_event(sub_q, shutdown_event)
 
         if self._worker_task is not None:
             self._worker_task.cancel()
@@ -148,60 +146,77 @@ class InProcessTaskRunner:
                 pass
             self._worker_task = None
 
-    async def enqueue(self, run_id: str) -> None:
+    async def enqueue(self, run_id: str, execution_id: str) -> None:
         if not self._running:
-            await self.start()
+            # Lifespan normally starts the runner. A lazy start must not mark this
+            # newly committed queue entry as orphaned before it can be consumed.
+            await self.start(reconcile=False)
+        self._history[run_id] = (execution_id, [])
         self._publish(
             run_id,
+            execution_id,
             {
                 "event": "run_queued",
                 "run_id": run_id,
                 "timestamp": _utcnow().isoformat(),
             },
         )
-        await self._queue.put(run_id)
+        self._queue.put_nowait((run_id, execution_id))
 
-    def get_history(self, run_id: str) -> list[dict[str, Any]]:
-        return list(self._history.get(run_id, []))
+    @staticmethod
+    def _deliver_event(queue: asyncio.Queue[dict[str, Any]], event: dict[str, Any]) -> None:
+        if queue.full():
+            if event.get("event") not in _TERMINAL_EVENTS:
+                return
+            queue.get_nowait()
+        queue.put_nowait(event)
 
-    def _publish(self, run_id: str, payload: dict[str, Any]) -> None:
-        hist = self._history[run_id]
-        hist.append(payload)
-        if len(hist) > self._max_history:
-            del hist[: len(hist) - self._max_history]
+    def _publish(self, run_id: str, execution_id: str, payload: dict[str, Any]) -> None:
+        event = {**payload, "execution_id": execution_id}
+        current = self._history.get(run_id)
+        if current is not None and current[0] == execution_id:
+            hist = current[1]
+            hist.append(event)
+            if len(hist) > self._max_history:
+                del hist[: len(hist) - self._max_history]
         for sub_q in list(self._subscribers.get(run_id, set())):
-            try:
-                sub_q.put_nowait(payload)
-            except asyncio.QueueFull:
-                pass
+            self._deliver_event(sub_q, event)
 
-    def _publish_threadsafe(self, run_id: str, payload: dict[str, Any]) -> None:
+    def _publish_threadsafe(self, run_id: str, execution_id: str, payload: dict[str, Any]) -> None:
         if self._loop is not None and self._loop.is_running():
-            self._loop.call_soon_threadsafe(self._publish, run_id, payload)
+            self._loop.call_soon_threadsafe(self._publish, run_id, execution_id, payload)
         else:
-            self._publish(run_id, payload)
+            self._publish(run_id, execution_id, payload)
 
-    async def subscribe_events(self, run_id: str) -> AsyncIterator[dict[str, Any]]:
+    @asynccontextmanager
+    async def listen(
+        self, run_id: str
+    ) -> AsyncIterator[tuple[list[dict[str, Any]], asyncio.Queue[dict[str, Any]]]]:
         sub_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
         self._subscribers[run_id].add(sub_q)
+        current = self._history.get(run_id)
         try:
-            while True:
-                event = await sub_q.get()
-                yield event
-                if event.get("event") in {"run_completed", "run_failed", "server_shutdown"}:
-                    break
+            yield (list(current[1]) if current else [], sub_q)
         finally:
             self._subscribers[run_id].discard(sub_q)
             if not self._subscribers[run_id]:
                 self._subscribers.pop(run_id, None)
 
+    async def subscribe_events(self, run_id: str) -> AsyncIterator[dict[str, Any]]:
+        async with self.listen(run_id) as (_, sub_q):
+            while True:
+                event = await sub_q.get()
+                yield event
+                if event.get("event") in _TERMINAL_EVENTS:
+                    break
+
     async def _worker_loop(self) -> None:
         while self._running:
-            run_id = await self._queue.get()
+            run_id, execution_id = await self._queue.get()
             try:
-                await self._execute_run(run_id)
+                await self._execute_run(run_id, execution_id)
             except Exception as exc:
-                await self._mark_run_failed(run_id, str(exc))
+                await self._mark_run_failed(run_id, execution_id, str(exc))
             finally:
                 self._queue.task_done()
 
@@ -243,13 +258,13 @@ class InProcessTaskRunner:
                         job.output_meta = output_meta
                 await session.commit()
 
-    async def _mark_run_failed(self, run_id: str, error_msg: str) -> None:
+    async def _mark_run_failed(self, run_id: str, execution_id: str, error_msg: str) -> None:
         async with self._db_lock:
             session_factory = get_session_factory()
             async with session_factory() as session:
                 now = _utcnow()
                 run = await session.get(Run, run_id)
-                if run is not None:
+                if run is not None and run.execution_id == execution_id:
                     run.status = "failed"
                     run.finished_at = now
                     metrics = dict(run.summary_metrics or {})
@@ -266,8 +281,11 @@ class InProcessTaskRunner:
                             job.finished_at = now
 
                     await session.commit()
+                else:
+                    return
         self._publish(
             run_id,
+            execution_id,
             {
                 "event": "run_failed",
                 "run_id": run_id,
@@ -276,24 +294,33 @@ class InProcessTaskRunner:
             },
         )
 
-    async def _execute_run(self, run_id: str) -> None:
+    async def _execute_run(self, run_id: str, execution_id: str) -> None:
         session_factory = get_session_factory()
         async with session_factory() as session:
+            claim = await session.execute(
+                update(Run)
+                .where(
+                    Run.id == run_id,
+                    Run.status == "queued",
+                    Run.execution_id == execution_id,
+                )
+                .values(status="running", started_at=_utcnow())
+                .execution_options(synchronize_session=False)
+            )
+            if claim.rowcount != 1:
+                return
             run = await session.get(Run, run_id)
             if run is None:
                 return
-
-            run.status = "running"
-            if run.started_at is None:
-                run.started_at = _utcnow()
             await session.commit()
 
             cfg = dict(run.config_snapshot or {})
             target_url: str | None = cfg.get("target_url")
             if not target_url and run.target_id:
                 target = await session.get(Target, run.target_id)
-                if target is not None:
-                    target_url = target.base_url
+                if target is None or target.project_id != run.project_id:
+                    raise ValueError("Run target no longer belongs to the project")
+                target_url = target.base_url
 
             pending = cfg.get("pending_modules")
             if isinstance(pending, list) and pending:
@@ -363,6 +390,7 @@ class InProcessTaskRunner:
 
         self._publish(
             run_id,
+            execution_id,
             {
                 "event": "run_started",
                 "run_id": run_id,
@@ -378,6 +406,7 @@ class InProcessTaskRunner:
         def on_log(message: str) -> None:
             self._publish_threadsafe(
                 run_id,
+                execution_id,
                 {
                     "event": "log",
                     "run_id": run_id,
@@ -390,6 +419,7 @@ class InProcessTaskRunner:
             module_events.append((module, status, meta))
             self._publish_threadsafe(
                 run_id,
+                execution_id,
                 {
                     "event": f"job_{status}",
                     "run_id": run_id,
@@ -452,9 +482,15 @@ class InProcessTaskRunner:
 
         # Ensure all module statuses & findings/artifacts are persisted cleanly
         async with self._db_lock, session_factory() as session:
+            run = await session.get(Run, run_id)
+            if run is None or run.execution_id != execution_id:
+                return
             seen_final: dict[str, tuple[str, dict[str, Any]]] = {}
             for mod, st, meta in module_events:
                 seen_final[mod] = (st, meta)
+            for mod in modules:
+                if seen_final.get(mod, (None, {}))[0] not in {"completed", "failed"}:
+                    seen_final[mod] = ("failed", {"error": "Module did not report a result"})
 
             jobs_res = await session.execute(select(Job).where(Job.run_id == run_id))
             existing_jobs = {j.module: j for j in jobs_res.scalars().all()}
@@ -526,25 +562,22 @@ class InProcessTaskRunner:
             failed_modules = [m for m, st in all_job_statuses.items() if st == "failed"]
             terminal_status = "failed" if failed_modules else "completed"
 
-            run = await session.get(Run, run_id)
-            merged_metrics: dict[str, Any] = {}
-            if run is not None:
-                prev_metrics = dict(run.summary_metrics or {})
-                new_metrics = dict(summary.get("summary_metrics", {}))
-                prev_mods = list(prev_metrics.get("modules_executed") or [])
-                merged_mods = list(dict.fromkeys([*prev_mods, *modules]))
-                merged_metrics = {**prev_metrics, **new_metrics, "modules_executed": merged_mods}
-                if failed_modules:
-                    merged_metrics["error"] = f"Module(s) failed: {', '.join(failed_modules)}"
-                else:
-                    merged_metrics.pop("error", None)
+            prev_metrics = dict(run.summary_metrics or {})
+            new_metrics = dict(summary.get("summary_metrics", {}))
+            prev_mods = list(prev_metrics.get("modules_executed") or [])
+            merged_mods = list(dict.fromkeys([*prev_mods, *modules]))
+            merged_metrics = {**prev_metrics, **new_metrics, "modules_executed": merged_mods}
+            if failed_modules:
+                merged_metrics["error"] = f"Module(s) failed: {', '.join(failed_modules)}"
+            else:
+                merged_metrics.pop("error", None)
 
-                cfg_snap = dict(run.config_snapshot or {})
-                cfg_snap.pop("pending_modules", None)
-                run.config_snapshot = cfg_snap
-                run.status = terminal_status
-                run.summary_metrics = merged_metrics
-                run.finished_at = _utcnow()
+            cfg_snap = dict(run.config_snapshot or {})
+            cfg_snap.pop("pending_modules", None)
+            run.config_snapshot = cfg_snap
+            run.status = terminal_status
+            run.summary_metrics = merged_metrics
+            run.finished_at = _utcnow()
 
             await session.commit()
 
@@ -567,4 +600,4 @@ class InProcessTaskRunner:
         }
         if failed_modules:
             payload["error"] = f"Module(s) failed: {', '.join(failed_modules)}"
-        self._publish(run_id, payload)
+        self._publish(run_id, execution_id, payload)

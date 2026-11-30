@@ -84,7 +84,7 @@ Already performed manual testing in the browser or captured traffic in Charles /
 
 1. Go to **Pipeline Runs (`/runs`)** and click **New Analysis** (or `/runs?new=1`).
 2. **Step 1 — Provide Traffic**:
-   - **Upload HAR**: Drag and drop `.har` files exported from Chrome DevTools, Charles, Fiddler, or mitmproxy.
+   - **Upload HAR**: Drag and drop `.har` files exported from Chrome DevTools, Charles, Fiddler, or mitmproxy. Files with the same name are kept as separate scenarios with numeric suffixes.
    - **Paste DevTools Text**: Paste **Copy as cURL**, **Copy all as cURL**, **Copy as fetch**, Burp/Charles **Raw HTTP**, or **HAR 1.2 JSON** (auto-detected).
    - **Reuse Historical HARs**: Pick scenarios from an earlier run in the same project (deduplicated by SHA-256).
 3. **Step 2 — Project Selection**: Auto-create/match from the detected host, create a new project, or attach to an existing project, then click **Launch Analysis**.
@@ -108,6 +108,7 @@ Fast core Hub analysis (`merge`) lands you in **Run Inspector (`/runs/:runId`)**
     - Toggle **Sync Results to Scenario L3** (`sync_scenarios=True` by default, `include_scenario_assertions=True` by default): matching `ScenarioModel` assertions automatically update to `passed` / `failed` in the database without running `mvn test` or needing a JDK.
     - **Checkpoint & Resume** (`POST /api/v1/projects/{project_id}/chain-runs/{chain_run_id}/resume`): If step *N* fails, fix the payload (`override_step_body`), headers (`override_step_headers`), assertions (`override_step_assertions`), or context variables (`override_vars`), and resume directly from `from_step_index` (alias `from_step`) without re-executing earlier passed steps.
 - **TryIt Replay & Role Matrix**:
+  - To use saved credentials, register the request's origin (scheme, host, and port) as a project target. HTTPS certificates are verified by default. For an internal CA, set `RECONQA_REPLAY_CA_FILE` to a PEM bundle readable by the backend (mount the file into the container for Docker).
   - From **Inventory**, **Capabilities**, or **Scenarios**, open the **TryIt Drawer** (`POST /api/v1/projects/{project_id}/replay`) with `runAssertions` and `syncScenarios` (`sync_scenarios=True`, `include_scenario_assertions=True`) enabled to spot-check an endpoint and immediately write back L3 assertion results (`synced_scenarios` / `synced_assertions`).
   - Use **Run Role Matrix** (`POST /api/v1/projects/{project_id}/replay-matrix`) to replay an endpoint concurrently across multiple `AuthProfile` roles plus an anonymous request for BFLA/IDOR verification.
 
@@ -295,7 +296,7 @@ uv run reconqa gate \
 
 **3. Exit Codes**:
 - `0`: All enabled quality gate rules passed.
-- `1`: One or more quality gate rules failed, the API returned HTTP `>= 400` / unreachable, or the project/run lookup failed.
+- `1`: A rule failed, the offline run or supplied baseline lacks usable evidence, the API returned HTTP `>= 400` or was unreachable, or the project/run lookup failed.
 - `2`: Invalid CLI arguments (e.g., specifying neither or both `--run-dir` and `--project-id`, `--api-url` without `--project-id`, or missing directory/config path).
 
 **4. REST API & Web UI**:

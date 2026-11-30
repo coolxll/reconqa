@@ -146,7 +146,6 @@ def analyze_har_performance(
             )
             encoding = rh.get("content-encoding", "").strip().lower()
             size_bytes = _compute_body_size(resp)
-            total_bytes += size_bytes
 
             timings = entry.get("timings") or {}
             ttfb_ms = _safe_ms(timings.get("wait"))
@@ -160,6 +159,10 @@ def analyze_har_performance(
                     2,
                 )
 
+            # Request-only imports have neither an HTTP response nor measured latency.
+            if not 100 <= status <= 599 and total_ms == 0.0 and ttfb_ms == 0.0:
+                continue
+            total_bytes += size_bytes
             row = {
                 "scenario": scenario,
                 "method": method,

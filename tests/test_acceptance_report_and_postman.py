@@ -40,6 +40,62 @@ def _setup_isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db_name
     return ws_dir
 
 
+def test_acceptance_report_requires_observed_evidence_to_pass() -> None:
+    empty = build_acceptance_report_data(project_id="new", project_name="New")
+    assert empty.summary.overall_status == "attention_needed"
+    assert "ATTENTION_NEEDED" in render_acceptance_report_markdown(empty)
+    request_only = build_acceptance_report_data(
+        project_id="requests",
+        project_name="Requests",
+        inventory={"total_endpoints": 1, "har_live_count": 0, "har_request_only_count": 1},
+    )
+    assert request_only.summary.overall_status == "attention_needed"
+
+    completed = build_acceptance_report_data(
+        project_id="tested",
+        project_name="Tested",
+        chain_runs=[{"status": "passed", "total_steps": 1, "completed_steps": 1}],
+    )
+    assert completed.summary.overall_status == "passed"
+
+
+@pytest.mark.parametrize(
+    ("media_type", "mode"),
+    [
+        ("application/x-www-form-urlencoded", "urlencoded"),
+        ("multipart/form-data", "formdata"),
+    ],
+)
+def test_postman_exports_forms_without_inventing_a_success_response(media_type, mode) -> None:
+    collection = export_postman_collection(
+        project_id="p",
+        project_name="Example",
+        inventory={
+            "endpoints": [
+                {
+                    "method": "POST",
+                    "path": "/api/order",
+                    "status_codes": [],
+                    "response_example": {"sample": "unrecorded"},
+                }
+            ]
+        },
+        openapi_doc={
+            "paths": {
+                "/api/order": {
+                    "post": {"requestBody": {"content": {media_type: {"example": {"plan": "standard"}}}}}
+                }
+            }
+        },
+    )
+    order = collection["item"][0]["item"][0]["item"][0]
+    assert order["request"]["body"] == {
+        "mode": mode,
+        mode: [{"key": "plan", "value": "standard", "type": "text"}],
+    }
+    assert order["response"] == []
+
+
 def test_acceptance_report_builders_and_xss_safety() -> None:
     """Verify 5-pillar aggregation, Markdown/HTML rendering, inline CSS, and strict XSS escaping."""
     xss_script = "<script>alert(1)</script>"

@@ -177,6 +177,7 @@ export interface Run {
   project_id: string;
   target_id: string | null;
   status: string;
+  execution_id?: string | null;
   trigger_source: string;
   workspace_dir: string;
   config_snapshot: Record<string, unknown>;

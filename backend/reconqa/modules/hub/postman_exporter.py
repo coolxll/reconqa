@@ -49,6 +49,10 @@ _COMMON_SHORT_SECRETS = frozenset(
 )
 _BUILTIN_VARS = frozenset({"baseUrl", "authToken", "authCookie", "apiKey"})
 _SERVER_ONLY_OPERATORS = frozenset({"sql_equals", "sql_exists", "custom"})
+_FORM_MODES = {
+    "application/x-www-form-urlencoded": "urlencoded",
+    "multipart/form-data": "formdata",
+}
 
 
 def _strip_fragment(path_or_url: str) -> str:
@@ -1078,12 +1082,25 @@ def export_postman_collection(
         # Body
         req_body_obj: dict[str, Any] | None = None
         raw_payload = ep.get("request_example")
-        if raw_payload is None and isinstance(openapi_op, dict):
-            req_b = openapi_op.get("requestBody")
-            if isinstance(req_b, dict) and isinstance(req_b.get("content"), dict):
-                gql_media = req_b["content"].get("application/graphql")
-                if isinstance(gql_media, dict) and gql_media.get("example") is not None:
-                    raw_payload = gql_media["example"]
+        req_b = (openapi_op or {}).get("requestBody")
+        content = req_b.get("content") if isinstance(req_b, dict) else None
+        content = content if isinstance(content, dict) else {}
+        explicit_type = str(
+            ep.get("request_content_type") or header_map.get("content-type", ("", ""))[1]
+        ).split(";", 1)[0].strip().lower()
+        form_type = explicit_type if explicit_type in _FORM_MODES else None
+        if not explicit_type and content and all(media_type in _FORM_MODES for media_type in content):
+            form_type = next(iter(content))
+
+        form_media = content.get(form_type) if form_type else None
+        if isinstance(form_media, dict):
+            raw_payload = form_media.get("example")
+            if raw_payload is None:
+                raw_payload = _synthesize_schema_example(form_media.get("schema"))
+        elif raw_payload is None:
+            gql_media = content.get("application/graphql")
+            if isinstance(gql_media, dict):
+                raw_payload = gql_media.get("example")
         if raw_payload is None and isinstance(ep.get("request_schema"), dict):
             raw_payload = _synthesize_schema_example(ep["request_schema"])
         if raw_payload is not None and method not in {"GET", "HEAD"}:
@@ -1099,7 +1116,25 @@ def export_postman_collection(
                 explicit_content_type=str(ep.get("request_content_type") or ""),
                 openapi_op=openapi_op,
             )
-            if is_raw_gql:
+            if form_type and isinstance(sanitized_body, dict):
+                mode = _FORM_MODES[form_type]
+                fields = [
+                    {
+                        "key": key,
+                        "value": (
+                            value if isinstance(value, str)
+                            else "" if value is None
+                            else json.dumps(value, ensure_ascii=False)
+                        ),
+                        "type": "text",
+                    }
+                    for key, values in sanitized_body.items()
+                    for value in (values if isinstance(values, list) else [values])
+                ]
+                req_body_obj = {"mode": mode, mode: fields}
+                # Postman supplies the content type, including a new multipart boundary.
+                header_map.pop("content-type", None)
+            elif is_raw_gql:
                 req_body_obj = {
                     "mode": "raw",
                     "raw": raw_text,
@@ -1145,15 +1180,18 @@ def export_postman_collection(
             request_obj["body"] = req_body_obj
 
         responses: list[dict[str, Any]] = []
-        if ep.get("response_example") is not None:
+        codes = [
+            code for code in (ep.get("status_codes") or [])
+            if isinstance(code, int) and 100 <= code <= 599
+        ]
+        if codes and ep.get("response_example") is not None:
             sanitized_resp = _sanitize_payload(ep["response_example"], collected_secrets)
             resp_body_str = (
                 json.dumps(sanitized_resp, ensure_ascii=False, indent=2)
                 if isinstance(sanitized_resp, (dict, list))
                 else str(sanitized_resp)
             )
-            codes = [int(c) for c in (ep.get("status_codes") or []) if isinstance(c, int)]
-            code = codes[0] if codes else 200
+            code = codes[0]
             responses.append(
                 {
                     "name": "Recorded Example",

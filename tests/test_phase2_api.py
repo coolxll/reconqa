@@ -14,6 +14,9 @@ from reconqa.modules.hub.openapi_merger import merge_to_openapi
 
 
 def test_text_importer_curl_fetch_raw_http_and_har_json(tmp_path: Path) -> None:
+    from reconqa.modules.hub.coverage_diff import compute_coverage_diff
+    from reconqa.modules.hub.quality_gate import extract_run_p95_ms
+    from reconqa.modules.performance.har_profiler import analyze_har_performance
     from reconqa.modules.recorder.text_importer import import_traffic_text
 
     # 1. Multi-cURL (Chrome DevTools Copy all as cURL bash)
@@ -43,12 +46,22 @@ curl 'https://shop.example.test/api/v1/cart/add' \
     for entry in har_obj["log"]["entries"]:
         names = [h["name"] for h in entry["request"].get("headers", [])]
         assert not any(n.startswith(":") for n in names), f"Pseudo-header left: {names}"
+        assert entry["response"]["status"] == 0
+        assert "text" not in entry["response"]["content"]
 
     # Verify downstream OpenAPI merge works on the synthetic HAR
     hub_dir = tmp_path / "hub_from_curl"
     spec = merge_to_openapi(curl_out, hub_dir)
     assert "/api/v1/items/search" in spec["paths"]
     assert "/api/v1/cart/add" in spec["paths"]
+    add = spec["paths"]["/api/v1/cart/add"]["post"]
+    assert set(add["responses"]) == {"default"}
+    assert add["x-perf-baseline"]["count"] == 0
+    coverage = compute_coverage_diff(hub_dir / "openapi.json", hub_dir)
+    assert coverage["covered_count"] == 0
+    assert coverage["har_request_only_count"] == 2
+    analyze_har_performance(curl_out, tmp_path / "performance")
+    assert extract_run_p95_ms(tmp_path) == (None, "none")
 
     # 2. Chrome DevTools Copy as fetch
     fetch_paste = """

@@ -52,7 +52,12 @@ def get_session_factory(database_url: str | None = None) -> async_sessionmaker[A
 
 def _migrate_schema(sync_conn: Any) -> None:
     inspector = inspect(sync_conn)
-    if "auth_profiles" in inspector.get_table_names():
+    table_names = inspector.get_table_names()
+    if "runs" in table_names:
+        existing_cols = {col["name"] for col in inspector.get_columns("runs")}
+        if "execution_id" not in existing_cols:
+            sync_conn.execute(text("ALTER TABLE runs ADD COLUMN execution_id VARCHAR(32)"))
+    if "auth_profiles" in table_names:
         existing_cols = {col["name"] for col in inspector.get_columns("auth_profiles")}
         if "auth_type" not in existing_cols:
             sync_conn.execute(

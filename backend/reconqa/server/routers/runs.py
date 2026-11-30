@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from fastapi import (
     APIRouter,
@@ -26,12 +27,12 @@ from fastapi import (
 )
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from reconqa.config import settings
-from reconqa.models.db import get_db
+from reconqa.models.db import get_db, get_session_factory
 from reconqa.models.schemas import RunCreate, RunOut
 from reconqa.models.tables import Artifact, Job, Project, Run, Target
 from reconqa.modules.recorder.har_importer import import_hars
@@ -72,11 +73,25 @@ def _get_runner(request: Request) -> InProcessTaskRunner:
 async def _get_run_with_jobs(db: AsyncSession, run_id: str) -> Run:
     res = await db.execute(
         select(Run).options(selectinload(Run.jobs)).where(Run.id == run_id)
+        .execution_options(populate_existing=True)
     )
     run = res.scalar_one_or_none()
     if run is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
     return run
+
+
+def _validate_run_modules(modules: list[str]) -> list[str]:
+    requested = list(dict.fromkeys(m.strip() for m in modules if m.strip()))
+    if not requested:
+        raise HTTPException(status_code=400, detail="At least one module is required")
+    invalid = [m for m in requested if m not in ALL_MODULES]
+    if invalid:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported module(s): {', '.join(invalid)}. Allowed: {', '.join(ALL_MODULES)}",
+        )
+    return requested
 
 
 async def _upsert_har_artifacts(db: AsyncSession, run: Run) -> None:
@@ -149,7 +164,7 @@ async def _sync_run_target_url_from_hars(
     configured_url = cfg.get("target_url")
     if not configured_url and run.target_id:
         target_obj = await db.get(Target, run.target_id)
-        if target_obj is not None:
+        if target_obj is not None and target_obj.project_id == run.project_id:
             configured_url = target_obj.base_url
 
     configured_host = (urlparse(str(configured_url)).hostname or "").lower() if configured_url else ""
@@ -204,24 +219,31 @@ async def create_run(
     project = await db.get(Project, project_id)
     if project is None:
         raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
+    if body.target_id is not None:
+        target = await db.get(Target, body.target_id)
+        if target is None or target.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Target not found in this project")
 
     effective_auto_start = auto_start
     if "auto_start" in body.config and body.config["auto_start"] is False:
         effective_auto_start = False
 
-    modules = list(body.modules or DEFAULT_MODULES)
+    modules = _validate_run_modules(body.modules or DEFAULT_MODULES)
     config_snapshot: dict[str, Any] = dict(body.config or {})
     _validate_run_config_paths(config_snapshot)
+    config_snapshot.pop("pending_modules", None)
     config_snapshot["modules"] = modules
     if body.name and body.name.strip():
         config_snapshot["run_name"] = body.name.strip()
     if body.target_url:
         config_snapshot["target_url"] = body.target_url
 
+    execution_id = uuid4().hex if effective_auto_start else None
     run = Run(
         project_id=project_id,
         target_id=body.target_id,
         status="queued" if effective_auto_start else "pending",
+        execution_id=execution_id,
         trigger_source=body.trigger_source,
         config_snapshot=config_snapshot,
     )
@@ -244,9 +266,9 @@ async def create_run(
     await db.commit()
     run = await _get_run_with_jobs(db, run.id)
 
-    if effective_auto_start:
+    if execution_id is not None:
         runner = _get_runner(request)
-        await runner.enqueue(run.id)
+        await runner.enqueue(run.id, execution_id)
 
     return run
 
@@ -299,7 +321,7 @@ async def upload_run_hars(
             raw_name = Path(upload.filename or f"upload_{idx}.har").name
             if not raw_name.endswith(".har"):
                 raw_name = f"{raw_name}.har"
-            dest = tmp_dir / raw_name
+            dest = ensure_dir(tmp_dir / str(idx)) / raw_name
             content = await upload.read()
             await asyncio.to_thread(dest.write_bytes, content)
             saved_paths.append(dest)
@@ -312,6 +334,7 @@ async def upload_run_hars(
             scenario_name=scenario_override,
             target_domain=target_domain,
             extract_js=not slim,
+            preserve_existing=True,
         )
 
     slim_stats: dict[str, Any] = {
@@ -504,6 +527,46 @@ async def reuse_run_hars(
     }
 
 
+async def _queue_run_execution(
+    db: AsyncSession, run: Run, config: dict[str, Any], modules: list[str]
+) -> str:
+    if run.status in {"queued", "running"}:
+        raise HTTPException(status_code=409, detail="Run is already queued or running")
+
+    execution_id = uuid4().hex
+    claim = await db.execute(
+        update(Run)
+        .where(
+            Run.id == run.id,
+            Run.status == run.status,
+            Run.execution_id == run.execution_id,
+        )
+        .values(
+            status="queued",
+            execution_id=execution_id,
+            config_snapshot=config,
+            started_at=None,
+            finished_at=None,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if claim.rowcount != 1:
+        raise HTTPException(status_code=409, detail="Run changed while scheduling execution")
+
+    existing_jobs = {j.module: j for j in run.jobs}
+    for mod in modules:
+        if mod in existing_jobs:
+            job = existing_jobs[mod]
+            job.status = "queued"
+            job.started_at = None
+            job.finished_at = None
+        else:
+            db.add(Job(run_id=run.id, module=mod, status="queued"))
+
+    await db.commit()
+    return execution_id
+
+
 @router.post("/runs/{run_id}/start", response_model=RunOut)
 async def start_run(
     run_id: str,
@@ -511,17 +574,12 @@ async def start_run(
     db: AsyncSession = Depends(get_db),
 ) -> Run:
     run = await _get_run_with_jobs(db, run_id)
-    if run.status == "running":
-        raise HTTPException(status_code=409, detail="Run is already running")
-
-    run.status = "queued"
-    for job in run.jobs:
-        if job.status in {"pending", "failed"}:
-            job.status = "queued"
-    await db.commit()
-
+    cfg = dict(run.config_snapshot or {})
+    modules = _validate_run_modules(list(cfg.get("modules") or DEFAULT_MODULES))
+    cfg.pop("pending_modules", None)
+    execution_id = await _queue_run_execution(db, run, cfg, modules)
     runner = _get_runner(request)
-    await runner.enqueue(run_id)
+    await runner.enqueue(run_id, execution_id)
     return await _get_run_with_jobs(db, run_id)
 
 
@@ -534,43 +592,19 @@ async def execute_run_modules(
 ) -> Run:
     """Incrementally execute one or more capability modules on an existing run."""
     run = await _get_run_with_jobs(db, run_id)
-    if run.status == "running":
-        raise HTTPException(status_code=409, detail="Run is currently executing")
-
-    requested = list(dict.fromkeys(m.strip() for m in body.modules if m and m.strip()))
-    if not requested:
-        raise HTTPException(status_code=400, detail="At least one module is required")
-    invalid = [m for m in requested if m not in ALL_MODULES]
-    if invalid:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported module(s): {', '.join(invalid)}. Allowed: {', '.join(ALL_MODULES)}",
-        )
+    requested = _validate_run_modules(body.modules)
 
     cfg = dict(run.config_snapshot or {})
+    existing_mods = list(cfg.get("modules") or [])
     if body.config:
-        for k, v in body.config.items():
-            cfg[k] = v
+        cfg.update(body.config)
     _validate_run_config_paths(cfg)
 
-    existing_mods = list(cfg.get("modules") or [])
     cfg["modules"] = list(dict.fromkeys([*existing_mods, *requested]))
     cfg["pending_modules"] = requested
-    run.config_snapshot = cfg
-    run.status = "queued"
-
-    existing_jobs = {j.module: j for j in run.jobs}
-    for mod in requested:
-        if mod in existing_jobs:
-            existing_jobs[mod].status = "queued"
-            existing_jobs[mod].finished_at = None
-        else:
-            db.add(Job(run_id=run.id, module=mod, status="queued"))
-
-    await db.commit()
-
+    execution_id = await _queue_run_execution(db, run, cfg, requested)
     runner = _get_runner(request)
-    await runner.enqueue(run_id)
+    await runner.enqueue(run_id, execution_id)
     return await _get_run_with_jobs(db, run_id)
 
 
@@ -611,50 +645,68 @@ async def stream_run_events(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> StreamingResponse:
-    run = await _get_run_with_jobs(db, run_id)
+    if await db.get(Run, run_id) is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+    await db.rollback()
     runner = _get_runner(request)
 
-    snapshot = {
-        "event": "snapshot",
-        "run_id": run.id,
-        "status": run.status,
-        "summary_metrics": run.summary_metrics or {},
-        "jobs": [
-            {"id": j.id, "module": j.module, "status": j.status}
-            for j in run.jobs
-        ],
-    }
-    history = runner.get_history(run_id)
-    is_terminal = run.status in {"completed", "failed"}
-
     async def event_generator() -> AsyncIterator[str]:
-        yield _format_sse("snapshot", snapshot)
-        saw_terminal = False
-        for item in history:
-            ev_name = str(item.get("event", "message"))
-            yield _format_sse(ev_name, item)
-            if ev_name in {"run_completed", "run_failed"}:
-                saw_terminal = True
+        terminal_events = {"run_completed", "run_failed"}
+        # Subscribe before the database read so that a completion during setup
+        # is either represented in the snapshot or waiting in the live queue.
+        async with runner.listen(run_id) as (history, queue):
+            async with get_session_factory()() as session:
+                try:
+                    run = await _get_run_with_jobs(session, run_id)
+                except HTTPException:
+                    # Deleted after the initial existence check.
+                    return
+                execution_id = run.execution_id
+                snapshot = {
+                    "event": "snapshot",
+                    "run_id": run_id,
+                    "execution_id": execution_id,
+                    "status": run.status,
+                    "summary_metrics": run.summary_metrics or {},
+                    "jobs": [
+                        {"id": j.id, "module": j.module, "status": j.status} for j in run.jobs
+                    ],
+                }
+            yield _format_sse("snapshot", snapshot)
 
-        if is_terminal:
-            if not saw_terminal:
-                term_event = "run_completed" if run.status == "completed" else "run_failed"
-                yield _format_sse(
-                    term_event,
-                    {
-                        "event": term_event,
-                        "run_id": run.id,
-                        "status": run.status,
-                        "summary_metrics": run.summary_metrics or {},
-                    },
-                )
-            return
+            for item in history:
+                if item.get("execution_id") != execution_id:
+                    continue
+                ev_name = str(item["event"])
+                yield _format_sse(ev_name, item)
+                if ev_name in terminal_events:
+                    return
 
-        async for event in runner.subscribe_events(run_id):
-            if await request.is_disconnected():
-                break
-            ev_name = str(event.get("event", "message"))
-            yield _format_sse(ev_name, event)
+            run_status = snapshot["status"]
+            if run_status in {"completed", "failed"}:
+                term_event = "run_completed" if run_status == "completed" else "run_failed"
+                payload = {**snapshot, "event": term_event}
+                if run_status == "failed" and snapshot["summary_metrics"].get("error"):
+                    payload["error"] = snapshot["summary_metrics"]["error"]
+                yield _format_sse(term_event, payload)
+                return
+
+            while True:
+                event = await queue.get()
+                if await request.is_disconnected():
+                    return
+                ev_name = str(event["event"])
+                if ev_name == "server_shutdown":
+                    yield _format_sse(ev_name, event)
+                    return
+                event_execution_id = event["execution_id"]
+                if execution_id is None and ev_name == "run_queued":
+                    execution_id = event_execution_id
+                if event_execution_id != execution_id:
+                    continue
+                yield _format_sse(ev_name, event)
+                if ev_name in terminal_events:
+                    return
 
     return StreamingResponse(
         event_generator(),
