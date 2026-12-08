@@ -1443,6 +1443,8 @@ async def test_p1_correlation_bindings_duplicate_chains_cred_resume_redaction_an
                 assert unresolved_resp.status_code == 200
                 ur = unresolved_resp.json()
                 assert ur["status"] == "failed"
+                assert ur["step_results"][0]["status_code"] == 0
+                assert "{{does_not_exist}}" in ur["step_results"][0]["url"]
                 assert "Missing required chain variable(s): does_not_exist" in (ur["step_results"][0]["error"] or "")
     finally:
         httpd.shutdown()

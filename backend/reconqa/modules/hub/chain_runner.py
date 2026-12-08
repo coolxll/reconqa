@@ -547,8 +547,10 @@ async def execute_chain(
             else None
         )
 
-        # Fail step cleanly before network I/O if any {{var_name}} template remained unresolved
+        # Fail step cleanly before network I/O if any {{var_name}} template remained unresolved.
+        # Check planned_url (pre-httpx.URL percent-encoding of "{{" / "}}") as well as resolved_url.
         missing_vars: set[str] = set()
+        missing_vars.update(_find_unresolved_vars(planned_url))
         missing_vars.update(_find_unresolved_vars(resolved_url))
         missing_vars.update(_find_unresolved_vars(rendered_query))
         missing_vars.update(_find_unresolved_vars(merged_headers))
@@ -565,7 +567,7 @@ async def execute_chain(
                     step=st.step,
                     name=st.name,
                     method=method,
-                    url=redact_secrets(sanitize_url_for_storage(resolved_url), secret_values),
+                    url=redact_secrets(sanitize_url_for_storage(planned_url), secret_values),
                     virtual_path=_build_step_virtual_path(st, secret_values),
                     status="failed",
                     status_code=0,
